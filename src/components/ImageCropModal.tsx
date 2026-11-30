@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
-import { X, Crop, Check, RefreshCw, Maximize2, Move } from 'lucide-react';
+import { X, Crop, Check, RefreshCw, Move } from 'lucide-react';
 import { ImageItem } from '../types';
 
 interface ImageCropModalProps {
@@ -10,6 +10,7 @@ interface ImageCropModalProps {
 }
 
 type AspectRatioOption = 'free' | '1:1' | '4:3' | '16:9' | '3:4' | 'a4';
+type DragMode = 'move' | 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'e' | 'w';
 
 interface CropBox {
   x: number;      // 0 to 1 (percentage of image width)
@@ -17,6 +18,8 @@ interface CropBox {
   width: number;  // 0 to 1
   height: number; // 0 to 1
 }
+
+const MAX_OUTPUT_EDGE = 2400;
 
 export const ImageCropModal: React.FC<ImageCropModalProps> = ({
   item,
@@ -29,26 +32,25 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
   const imgRef = useRef<HTMLImageElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
-  // Crop box in normalized (0..1) units
   const [crop, setCrop] = useState<CropBox>({ x: 0, y: 0, width: 1, height: 1 });
   const [aspectRatio, setAspectRatio] = useState<AspectRatioOption>('free');
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
 
-  // Active drag handle state
-  const [dragMode, setDragMode] = useState<'move' | 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'e' | 'w' | null>(null);
-  const dragStartRef = useRef<{ mouseX: number; mouseY: number; initialCrop: CropBox }>({
-    mouseX: 0,
-    mouseY: 0,
-    initialCrop: { x: 0, y: 0, width: 1, height: 1 },
-  });
+  const dragRef = useRef<{ mode: DragMode; startX: number; startY: number; initialCrop: CropBox } | null>(null);
+  const pendingCropRef = useRef<CropBox | null>(null);
+  const rafRef = useRef<number | null>(null);
 
-  // Reset crop when item changes or modal opens
   useEffect(() => {
     setCrop({ x: 0, y: 0, width: 1, height: 1 });
     setAspectRatio('free');
   }, [item?.id, isOpen]);
 
-  // Handle aspect ratio selection
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    };
+  }, []);
+
   const handleApplyAspectRatio = useCallback((ratioKey: AspectRatioOption) => {
     setAspectRatio(ratioKey);
     if (ratioKey === 'free') return;
@@ -58,13 +60,11 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
     else if (ratioKey === '4:3') targetRatio = 4 / 3;
     else if (ratioKey === '16:9') targetRatio = 16 / 9;
     else if (ratioKey === '3:4') targetRatio = 3 / 4;
-    else if (ratioKey === 'a4') targetRatio = 1 / 1.4142; // standard portrait document ratio
+    else if (ratioKey === 'a4') targetRatio = 1 / 1.4142;
 
     const imgW = item.width || 800;
     const imgH = item.height || 600;
-    const currentImgRatio = imgW / imgH;
 
-    // Calculate normalized box that fits within 0..1
     let w = 0.9;
     let h = (w * imgW) / (targetRatio * imgH);
 
@@ -84,151 +84,160 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
     setAspectRatio('free');
   };
 
-  // Drag logic relative to standard image element bounding rect
-  const handleMouseDown = (
-    e: React.MouseEvent | React.TouchEvent,
-    mode: 'move' | 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'e' | 'w'
-  ) => {
-    e.stopPropagation();
-    e.preventDefault();
-
-    const clientX = 'touches' in e ? e.touches[0].clientX : e.clientX;
-    const clientY = 'touches' in e ? e.touches[0].clientY : e.clientY;
-
-    setDragMode(mode);
-    dragStartRef.current = {
-      mouseX: clientX,
-      mouseY: clientY,
-      initialCrop: { ...crop },
-    };
-  };
-
-  const handlePointerMove = useCallback(
-    (e: MouseEvent | TouchEvent) => {
-      if (!dragMode || !imgRef.current) return;
-
-      const rect = imgRef.current.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
-
-      const clientX = 'touches' in e ? e.touches[0].clientX : (e as MouseEvent).clientX;
-      const clientY = 'touches' in e ? e.touches[0].clientY : (e as MouseEvent).clientY;
-
-      const deltaX = (clientX - dragStartRef.current.mouseX) / rect.width;
-      const deltaY = (clientY - dragStartRef.current.mouseY) / rect.height;
-
-      const init = dragStartRef.current.initialCrop;
-      const minSize = 0.05; // 5% minimum size
-
-      let newX = init.x;
-      let newY = init.y;
-      let newW = init.width;
-      let newH = init.height;
-
-      if (dragMode === 'move') {
-        newX = Math.max(0, Math.min(1 - init.width, init.x + deltaX));
-        newY = Math.max(0, Math.min(1 - init.height, init.y + deltaY));
-      } else {
-        // Handle resizing handles
-        if (dragMode.includes('e')) {
-          newW = Math.max(minSize, Math.min(1 - init.x, init.width + deltaX));
-        }
-        if (dragMode.includes('s')) {
-          newH = Math.max(minSize, Math.min(1 - init.y, init.height + deltaY));
-        }
-        if (dragMode.includes('w')) {
-          const possibleW = Math.max(minSize, init.width - deltaX);
-          newX = Math.max(0, init.x + (init.width - possibleW));
-          newW = init.x + init.width - newX;
-        }
-        if (dragMode.includes('n')) {
-          const possibleH = Math.max(minSize, init.height - deltaY);
-          newY = Math.max(0, init.y + (init.height - possibleH));
-          newH = init.y + init.height - newY;
-        }
-      }
-
-      setCrop({
-        x: Math.max(0, newX),
-        y: Math.max(0, newY),
-        width: Math.min(1 - newX, newW),
-        height: Math.min(1 - newY, newH),
-      });
-    },
-    [dragMode]
-  );
-
-  const handlePointerUp = useCallback(() => {
-    setDragMode(null);
+  // Coalesce drag updates into one paint per frame. Without this every pointermove
+  // re-renders the whole modal and mobile browsers drop the gesture mid-drag.
+  const scheduleCrop = useCallback((next: CropBox) => {
+    pendingCropRef.current = next;
+    if (rafRef.current !== null) return;
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      if (pendingCropRef.current) setCrop(pendingCropRef.current);
+    });
   }, []);
 
-  useEffect(() => {
-    if (dragMode) {
-      window.addEventListener('mousemove', handlePointerMove);
-      window.addEventListener('mouseup', handlePointerUp);
-      window.addEventListener('touchmove', handlePointerMove);
-      window.addEventListener('touchend', handlePointerUp);
-    }
-    return () => {
-      window.removeEventListener('mousemove', handlePointerMove);
-      window.removeEventListener('mouseup', handlePointerUp);
-      window.removeEventListener('touchmove', handlePointerMove);
-      window.removeEventListener('touchend', handlePointerUp);
-    };
-  }, [dragMode, handlePointerMove, handlePointerUp]);
+  const handlePointerMove = useCallback((e: PointerEvent) => {
+    const drag = dragRef.current;
+    const img = imgRef.current;
+    if (!drag || !img) return;
 
-  // Execute Canvas Cropping
+    const rect = img.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    const deltaX = (e.clientX - drag.startX) / rect.width;
+    const deltaY = (e.clientY - drag.startY) / rect.height;
+    const init = drag.initialCrop;
+    const minSize = 0.05;
+
+    let newX = init.x;
+    let newY = init.y;
+    let newW = init.width;
+    let newH = init.height;
+
+    if (drag.mode === 'move') {
+      newX = Math.max(0, Math.min(1 - init.width, init.x + deltaX));
+      newY = Math.max(0, Math.min(1 - init.height, init.y + deltaY));
+    } else {
+      if (drag.mode.includes('e')) {
+        newW = Math.max(minSize, Math.min(1 - init.x, init.width + deltaX));
+      }
+      if (drag.mode.includes('s')) {
+        newH = Math.max(minSize, Math.min(1 - init.y, init.height + deltaY));
+      }
+      if (drag.mode.includes('w')) {
+        const possibleW = Math.max(minSize, init.width - deltaX);
+        newX = Math.max(0, init.x + (init.width - possibleW));
+        newW = init.x + init.width - newX;
+      }
+      if (drag.mode.includes('n')) {
+        const possibleH = Math.max(minSize, init.height - deltaY);
+        newY = Math.max(0, init.y + (init.height - possibleH));
+        newH = init.y + init.height - newY;
+      }
+    }
+
+    scheduleCrop({
+      x: Math.max(0, newX),
+      y: Math.max(0, newY),
+      width: Math.min(1 - newX, newW),
+      height: Math.min(1 - newY, newH),
+    });
+  }, [scheduleCrop]);
+
+  const endDrag = useCallback(() => {
+    dragRef.current = null;
+    window.removeEventListener('pointermove', handlePointerMove);
+    window.removeEventListener('pointerup', endDrag);
+    window.removeEventListener('pointercancel', endDrag);
+  }, [handlePointerMove]);
+
+  const startDrag = (mode: DragMode) => (e: React.PointerEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragRef.current = { mode, startX: e.clientX, startY: e.clientY, initialCrop: { ...crop } };
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', endDrag);
+    window.addEventListener('pointercancel', endDrag);
+  };
+
+  const loadSource = async (src: string): Promise<any> => {
+    const displayed = imgRef.current;
+    if (displayed && displayed.complete && displayed.naturalWidth > 0) {
+      return displayed;
+    }
+    if (typeof createImageBitmap === 'function') {
+      try {
+        const blob = await (await fetch(src)).blob();
+        return await createImageBitmap(blob);
+      } catch {
+        // fall through to the <img> path
+      }
+    }
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    await new Promise((resolve, reject) => {
+      img.onload = resolve;
+      img.onerror = reject;
+      img.src = src;
+    });
+    return img;
+  };
+
   const handleSave = async () => {
     if (!item || isProcessing) return;
     setIsProcessing(true);
 
     try {
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
+      const source = await loadSource(item.src);
+      // <img> reports layout size in .width, intrinsic size in .naturalWidth.
+      const sourceW = source.naturalWidth || source.width || item.width || 800;
+      const sourceH = source.naturalHeight || source.height || item.height || 600;
 
-      await new Promise((resolve, reject) => {
-        img.onload = resolve;
-        img.onerror = reject;
-        img.src = item.src;
-      });
+      const cropPxX = Math.round(crop.x * sourceW);
+      const cropPxY = Math.round(crop.y * sourceH);
+      const cropPxW = Math.max(1, Math.round(crop.width * sourceW));
+      const cropPxH = Math.max(1, Math.round(crop.height * sourceH));
 
-      const originalW = img.naturalWidth || item.width || 800;
-      const originalH = img.naturalHeight || item.height || 600;
+      // Cap the output so a 12MP phone photo does not allocate a huge canvas.
+      const scale = Math.min(1, MAX_OUTPUT_EDGE / Math.max(cropPxW, cropPxH));
+      const outW = Math.max(1, Math.round(cropPxW * scale));
+      const outH = Math.max(1, Math.round(cropPxH * scale));
 
-      // Calculate pixel crop coordinates
-      const cropPxX = Math.round(crop.x * originalW);
-      const cropPxY = Math.round(crop.y * originalH);
-      const cropPxW = Math.max(1, Math.round(crop.width * originalW));
-      const cropPxH = Math.max(1, Math.round(crop.height * originalH));
-
-      // Offscreen canvas
       const canvas = document.createElement('canvas');
-      canvas.width = cropPxW;
-      canvas.height = cropPxH;
+      canvas.width = outW;
+      canvas.height = outH;
 
       const ctx = canvas.getContext('2d');
       if (!ctx) throw new Error('Canvas context not available');
-
-      // Draw cropped section
-      ctx.drawImage(
-        img,
-        cropPxX,
-        cropPxY,
-        cropPxW,
-        cropPxH,
-        0,
-        0,
-        cropPxW,
-        cropPxH
-      );
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(source, cropPxX, cropPxY, cropPxW, cropPxH, 0, 0, outW, outH);
 
       const mimeType = item.type === 'image/png' ? 'image/png' : 'image/jpeg';
-      const croppedDataUrl = canvas.toDataURL(mimeType, 0.92);
 
-      // Estimate byte size from data URL
-      const base64Length = croppedDataUrl.split(',')[1]?.length || 0;
-      const estimatedBytes = Math.round((base64Length * 3) / 4);
+      const blob = await new Promise<Blob | null>((resolve) => {
+        if (typeof canvas.toBlob === 'function') {
+          canvas.toBlob(resolve, mimeType, 0.92);
+        } else {
+          resolve(null);
+        }
+      });
 
-      onSaveCrop(item.id, croppedDataUrl, cropPxW, cropPxH, estimatedBytes);
+      let resultSrc: string;
+      let resultSize: number;
+      if (blob) {
+        resultSrc = URL.createObjectURL(blob);
+        resultSize = blob.size;
+      } else {
+        resultSrc = canvas.toDataURL(mimeType, 0.92);
+        const base64Length = resultSrc.split(',')[1]?.length || 0;
+        resultSize = Math.round((base64Length * 3) / 4);
+      }
+
+      canvas.width = 0;
+      canvas.height = 0;
+      if (typeof source.close === 'function') source.close();
+
+      onSaveCrop(item.id, resultSrc, outW, outH, resultSize);
       onClose();
     } catch (err) {
       console.error('Cropping failed:', err);
@@ -237,12 +246,22 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
     }
   };
 
-  // Calculate pixel preview info
   const previewPixelW = Math.round(crop.width * (item.width || 800));
   const previewPixelH = Math.round(crop.height * (item.height || 600));
 
+  const handles: { mode: DragMode; className: string }[] = [
+    { mode: 'nw', className: '-top-3 -left-3 cursor-nwse-resize' },
+    { mode: 'ne', className: '-top-3 -right-3 cursor-nesw-resize' },
+    { mode: 'sw', className: '-bottom-3 -left-3 cursor-nesw-resize' },
+    { mode: 'se', className: '-bottom-3 -right-3 cursor-nwse-resize' },
+    { mode: 'n', className: '-top-2 left-1/2 -translate-x-1/2 cursor-ns-resize' },
+    { mode: 's', className: '-bottom-2 left-1/2 -translate-x-1/2 cursor-ns-resize' },
+    { mode: 'w', className: 'top-1/2 -translate-y-1/2 -left-2 cursor-ew-resize' },
+    { mode: 'e', className: 'top-1/2 -translate-y-1/2 -right-2 cursor-ew-resize' },
+  ];
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-xs select-none">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/75 select-none">
       <div className="relative w-full max-w-4xl bg-white rounded-3xl shadow-2xl border border-slate-100 overflow-hidden flex flex-col max-h-[92vh]">
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100 bg-slate-50/60">
@@ -304,45 +323,34 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
             </button>
           </div>
 
-          {/* Canvas Interactive Crop View Area */}
+          {/* Interactive Crop View Area */}
           <div
             ref={containerRef}
             className="relative w-full bg-slate-900 rounded-2xl p-4 flex items-center justify-center min-h-[340px] max-h-[480px] overflow-hidden"
+            style={{ touchAction: 'none', overscrollBehavior: 'contain' }}
           >
             <div className="relative inline-block max-w-full max-h-[420px]">
-              {/* Base Image */}
               <img
                 ref={imgRef}
                 src={item.src}
                 alt="Crop Target"
+                draggable={false}
+                decoding="async"
                 className="max-w-full max-h-[420px] object-contain block pointer-events-none rounded-sm"
               />
 
-              {/* Darkened Overlay mask outside crop area */}
+              {/* Crop box. The huge outer shadow is the darkened mask: one element,
+                  cheaper to paint on mobile than recomputing a clip-path polygon. */}
               <div
-                className="absolute inset-0 bg-black/55 pointer-events-none"
-                style={{
-                  clipPath: `polygon(
-                    0% 0%, 100% 0%, 100% 100%, 0% 100%, 0% 0%,
-                    ${crop.x * 100}% ${crop.y * 100}%,
-                    ${crop.x * 100}% ${(crop.y + crop.height) * 100}%,
-                    ${(crop.x + crop.width) * 100}% ${(crop.y + crop.height) * 100}%,
-                    ${(crop.x + crop.width) * 100}% ${crop.y * 100}%,
-                    ${crop.x * 100}% ${crop.y * 100}%
-                  )`,
-                }}
-              />
-
-              {/* Active Crop Box Overlay */}
-              <div
-                onMouseDown={(e) => handleMouseDown(e, 'move')}
-                onTouchStart={(e) => handleMouseDown(e, 'move')}
-                className="absolute border-2 border-indigo-400 shadow-[0_0_0_1px_rgba(255,255,255,0.8)] cursor-move group"
+                onPointerDown={startDrag('move')}
+                className="absolute border-2 border-indigo-400 cursor-move group"
                 style={{
                   left: `${crop.x * 100}%`,
                   top: `${crop.y * 100}%`,
                   width: `${crop.width * 100}%`,
                   height: `${crop.height * 100}%`,
+                  boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.55)',
+                  touchAction: 'none',
                 }}
               >
                 {/* 3x3 Rule-of-Thirds Grid Lines */}
@@ -358,56 +366,21 @@ export const ImageCropModal: React.FC<ImageCropModalProps> = ({
                   <div></div>
                 </div>
 
-                {/* Move Hint Icon */}
                 <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none">
-                  <span className="bg-slate-900/80 text-white text-[11px] font-semibold px-2 py-1 rounded-full flex items-center gap-1 backdrop-blur-xs">
+                  <span className="bg-slate-900/80 text-white text-[11px] font-semibold px-2 py-1 rounded-full flex items-center gap-1">
                     <Move className="w-3 h-3" /> Drag box to position
                   </span>
                 </div>
 
-                {/* Corner Resizing Handles */}
-                <div
-                  onMouseDown={(e) => handleMouseDown(e, 'nw')}
-                  onTouchStart={(e) => handleMouseDown(e, 'nw')}
-                  className="absolute -top-2 -left-2 w-4 h-4 bg-white border-2 border-indigo-600 rounded-full cursor-nwse-resize shadow-md"
-                />
-                <div
-                  onMouseDown={(e) => handleMouseDown(e, 'ne')}
-                  onTouchStart={(e) => handleMouseDown(e, 'ne')}
-                  className="absolute -top-2 -right-2 w-4 h-4 bg-white border-2 border-indigo-600 rounded-full cursor-nesw-resize shadow-md"
-                />
-                <div
-                  onMouseDown={(e) => handleMouseDown(e, 'sw')}
-                  onTouchStart={(e) => handleMouseDown(e, 'sw')}
-                  className="absolute -bottom-2 -left-2 w-4 h-4 bg-white border-2 border-indigo-600 rounded-full cursor-nesw-resize shadow-md"
-                />
-                <div
-                  onMouseDown={(e) => handleMouseDown(e, 'se')}
-                  onTouchStart={(e) => handleMouseDown(e, 'se')}
-                  className="absolute -bottom-2 -right-2 w-4 h-4 bg-white border-2 border-indigo-600 rounded-full cursor-nwse-resize shadow-md"
-                />
-
-                {/* Edge Resizing Handles */}
-                <div
-                  onMouseDown={(e) => handleMouseDown(e, 'n')}
-                  onTouchStart={(e) => handleMouseDown(e, 'n')}
-                  className="absolute -top-1.5 left-1/2 -translate-x-1/2 w-6 h-2 bg-white border border-indigo-600 rounded-full cursor-ns-resize shadow-xs"
-                />
-                <div
-                  onMouseDown={(e) => handleMouseDown(e, 's')}
-                  onTouchStart={(e) => handleMouseDown(e, 's')}
-                  className="absolute -bottom-1.5 left-1/2 -translate-x-1/2 w-6 h-2 bg-white border border-indigo-600 rounded-full cursor-ns-resize shadow-xs"
-                />
-                <div
-                  onMouseDown={(e) => handleMouseDown(e, 'w')}
-                  onTouchStart={(e) => handleMouseDown(e, 'w')}
-                  className="absolute top-1/2 -translate-y-1/2 -left-1.5 w-2 h-6 bg-white border border-indigo-600 rounded-full cursor-ew-resize shadow-xs"
-                />
-                <div
-                  onMouseDown={(e) => handleMouseDown(e, 'e')}
-                  onTouchStart={(e) => handleMouseDown(e, 'e')}
-                  className="absolute top-1/2 -translate-y-1/2 -right-1.5 w-2 h-6 bg-white border border-indigo-600 rounded-full cursor-ew-resize shadow-xs"
-                />
+                {/* Resize handles: 24px hit area for fingers, 16px on desktop */}
+                {handles.map(({ mode, className }) => (
+                  <div
+                    key={mode}
+                    onPointerDown={startDrag(mode)}
+                    className={`absolute w-6 h-6 sm:w-4 sm:h-4 bg-white border-2 border-indigo-600 rounded-full shadow-md ${className}`}
+                    style={{ touchAction: 'none' }}
+                  />
+                ))}
               </div>
             </div>
           </div>
