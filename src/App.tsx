@@ -287,17 +287,17 @@ export default function App() {
   const handleSaveCroppedItem = useCallback(
     (itemId: string, croppedSrc: string, newWidth: number, newHeight: number, newSize: number) => {
       setItems((prev) =>
-        prev.map((item) =>
-          item.id === itemId
-            ? {
-                ...item,
-                src: croppedSrc,
-                width: newWidth,
-                height: newHeight,
-                size: newSize,
-              }
-            : item
-        )
+        prev.map((item) => {
+          if (item.id !== itemId) return item;
+          if (item.src.startsWith('blob:')) URL.revokeObjectURL(item.src);
+          return {
+            ...item,
+            src: croppedSrc,
+            width: newWidth,
+            height: newHeight,
+            size: newSize,
+          };
+        })
       );
       showToast('Image cropped successfully');
     },
